@@ -70,6 +70,8 @@ def parse_chain(data: dict) -> dict:
             raise ValueError("step prev must be a string")
 
         digest = raw.get("digest")
+        if digest is not None and not _digest_shape(digest):
+            raise ValueError("step digest must be 64 lowercase hex characters")
 
         if "payload" not in raw:
             raise ValueError("step payload is required")
@@ -95,7 +97,7 @@ def check_genesis(chain: dict, expected: str) -> bool:
         isinstance(expected, str)
         and expected != ""
         and isinstance(genesis, str)
-        and genesis != ""
+        and genesis == expected
     )
 
 
@@ -103,7 +105,7 @@ def step_digest(prev: str, payload: Any) -> str:
     """Return the digest for one step, binding it to the previous digest."""
     if not isinstance(prev, str):
         raise ValueError("prev must be a string")
-    material = _canonical(payload)
+    material = f"{prev}:{_canonical(payload)}"
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
@@ -120,32 +122,37 @@ def verify_chain(chain: dict) -> dict:
 
     steps = parsed["steps"]
     expected_prev = genesis
-    result = _result(True, None, "")
 
     for position, step in enumerate(steps):
+        if step["index"] != position:
+            return _result(False, position, "step_sequence")
         if step["prev"] != expected_prev:
-            result = _result(False, position, "previous_digest_mismatch")
-            continue
+            return _result(False, position, "previous_digest_mismatch")
         if not _digest_shape(step["digest"]):
-            result = _result(False, position, "invalid_digest")
-            continue
+            return _result(False, position, "invalid_digest")
         if step["digest"] != step_digest(expected_prev, step["payload"]):
-            result = _result(False, position, "digest_mismatch")
-            continue
+            return _result(False, position, "digest_mismatch")
         expected_prev = step["digest"]
 
-    return result
+    declared = parsed["declared_length"]
+    if declared is None:
+        return _result(False, len(steps), "missing_declared_length")
+    if declared != len(steps):
+        return _result(False, len(steps), "length_mismatch")
+
+    return _result(True, None, "")
 
 
 def check_length(chain: dict, declared: int) -> bool:
     """Return whether the number of steps agrees with the declared length."""
     if not isinstance(chain, Mapping):
         return False
-    return (
-        isinstance(declared, int)
-        and not isinstance(declared, bool)
-        and declared >= 0
-    )
+    steps = chain.get("steps")
+    if not isinstance(steps, list):
+        return False
+    if isinstance(declared, bool) or not isinstance(declared, int) or declared < 0:
+        return False
+    return len(steps) == declared
 
 
 def check_truncation(chain: dict, declared: int) -> bool:
@@ -157,7 +164,7 @@ def check_truncation(chain: dict, declared: int) -> bool:
         return False
     if isinstance(declared, bool) or not isinstance(declared, int) or declared < 0:
         return False
-    return len(steps) > declared
+    return len(steps) < declared
 
 
 def validate_chain(chain: dict) -> list[str]:
@@ -179,9 +186,17 @@ def validate_chain(chain: dict) -> list[str]:
         issues.append("invalid_steps")
         return issues
 
+    seen: set[Any] = set()
     for step in steps:
         if not isinstance(step, Mapping):
             issues.append("invalid_step")
+            continue
+        index = step.get("index")
+        if index in seen:
+            if "duplicate_step" not in issues:
+                issues.append("duplicate_step")
+        else:
+            seen.add(index)
 
     return issues
 
@@ -195,25 +210,4 @@ def chain2_batch(chains: dict) -> dict:
     else:
         raise TypeError("chains must be a mapping or a list")
 
-    results: dict = {}
-    carry: str | None = None
-
-    for name, chain in items:
-        current = chain
-        if carry is not None:
-            if not isinstance(chain, Mapping):
-                results[name] = _result(False, 0, "malformed_chain")
-                continue
-            current = dict(chain)
-            current["genesis"] = carry
-
-        results[name] = verify_chain(current)
-
-        if isinstance(current, Mapping):
-            steps = current.get("steps")
-            if isinstance(steps, list) and steps and isinstance(steps[-1], Mapping):
-                digest = steps[-1].get("digest")
-                if isinstance(digest, str):
-                    carry = digest
-
-    return results
+    return {name: verify_chain(chain) for name, chain in items}
